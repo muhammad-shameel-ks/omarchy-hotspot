@@ -371,6 +371,11 @@ start_ap() {
   # Best effort: never let the AP vif sleep. iwlwifi rejects this on AP-mode
   # vifs (-95), where PS is not applicable anyway; other drivers honour it.
   iw dev "$VIF" set power_save off 2>/dev/null || true
+  # Stabilise marginal 2x2 clients: cap HT to 1SS MCS0-7. On this 8265 the
+  # 2SS rates produced ~5% MAC retries, and with ~30 packets per video frame
+  # that invalidated enough frames to trip Moonlight's frame-loss warning.
+  # 150 Mbit/s is still ~8x a 1080p60 stream.
+  iw dev "$VIF" set bitrates ht-mcs-5 0 1 2 3 4 5 6 7 2>/dev/null || true
 
   # Forward + NAT through the default route (any uplink, VLAN included).
   sysctl -q -w net.ipv4.ip_forward=1
