@@ -57,6 +57,11 @@ station_channel() {
 FIVE_GHZ_CHANNELS="36 40 44 48"
 # 80 MHz block centre of UNII-1 is 5210 MHz -> VHT seg0 index 42.
 FIVE_GHZ_SEG0_80=42
+# Width for the solo 5 GHz AP. 80 MHz dropped this 2x2 iwlwifi client to
+# MCS5/6 with ~5% MAC retries under a 19 Mbit/s stream; 40 MHz keeps the link
+# at a stable MCS and still leaves an order of magnitude of headroom. Set to
+# 80 to restore VHT80 (the helper will pick the UNII-1 80 MHz block).
+FIVE_GHZ_SOLO_WIDTH=40
 
 # True when the phy currently allows an AP to beacon on channel $1.
 # `iw phy` marks an unusable channel with "no IR", "disabled", "radar
@@ -250,7 +255,7 @@ write_hostapd_conf() {
     # rule forces the AP to mirror the station's channel and width.)
     channel="$(pick_5ghz_channel)"
     if [ -n "$channel" ]; then
-      width=80
+      width=$FIVE_GHZ_SOLO_WIDTH
       solo_5ghz=1
     fi
   fi

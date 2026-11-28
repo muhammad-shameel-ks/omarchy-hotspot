@@ -23,7 +23,7 @@ current connection — while the station link stays up the entire time.
 - 📱 **Scannable QR code** — join with any phone camera (`WIFI:T:WPA;S:OmarchyHotspot;P:…;;`), shown right in the popup.
 - 🎛️ **Interactive panel** — hero toggle, live status (uplink, channel, connected clients), copy-password, keyboard navigation (`j/k`, `Enter`, `Esc`).
 - 🌐 **Shares any uplink** — NAT follows the default route: Ethernet, phone tether, or a VLAN-tagged interface. Whatever carries your internet is shared.
-- 📶 **5 GHz by default** — with no station link the AP pins UNII-1 (channel 36, VHT80), so phones get the fast band instead of falling back to 2.4 GHz.
+- 📶 **5 GHz by default** — with no station link the AP pins UNII-1 (channel 36) at 40 MHz HT for a stable 2x2 link; set `FIVE_GHZ_SOLO_WIDTH=80` in the helper for VHT80.
 - 🔒 **WPA2** with a persistent random password — **editable in the panel** (pencil icon → inline field; takes effect immediately, QR regenerates).
 - ⚡ **Passwordless toggling** — a scoped polkit rule lets the bar widget drive the root helper without prompts.
 
@@ -68,8 +68,9 @@ The AP runs on a **virtual interface** (`ap0`) alongside your station interface:
   Intel AX200/AX210 (iwlwifi) work; the AP **must mirror the station's
   channel and channel width** while it is associated (a single phy context per
   radio, i.e. `#channels <= 1`), which is why the helper follows the station
-  and only picks its own band — UNII-1, channel 36, VHT80 — when there is no
-  station link. A width mismatch makes iwlwifi silently refuse to beacon.
+  and only picks its own band — UNII-1, channel 36 (40 MHz by default, VHT80
+  with `FIVE_GHZ_SOLO_WIDTH=80`) — when there is no station link. A width
+  mismatch makes iwlwifi silently refuse to beacon.
 
 ## Installation
 
@@ -123,6 +124,7 @@ sudo pacman -Rns hostapd dnsmasq               # optional: if nothing else uses 
 |---|---|
 | Phone can't see the AP | AP channel width ≠ station width. Recreate the profile / check `journalctl -u omarchy-hotspot`. |
 | AP is on 2.4 GHz when you expected 5 GHz | Two causes. **Station associated on 2.4 GHz:** iwlwifi allows only one channel for station + AP, so the AP must mirror it — disconnect the station (share Ethernet instead) and toggle again. **No station, still 2.4 GHz:** the Intel phy's LAR is at the world regdomain and marks every 5 GHz channel `no IR`; the helper asks NetworkManager to rescan before starting hostapd, waits for LAR to allow ch36, then re-checks. If it still falls back to ch1, `iw phy phy0 info \| grep 'MHz \[36\]'` will show `no IR` — the radio has not learned a country and cannot beacon 5 GHz yet. |
+| 5 GHz link drops to MCS5/6 with several % MAC retries | The 80 MHz block is too wide for this 2x2 client (frequency-selective fading / weak second chain). The helper defaults solo 5 GHz to 40 MHz HT, which holds MCS15/300 Mbit/s at the same range; set `FIVE_GHZ_SOLO_WIDTH=80` to restore VHT80. |
 | Moonlight shows "Slow connection to PC" | Check the AP channel first: `iw dev ap0 info` (2.4 GHz/20 MHz is the usual cause). Then `iw dev ap0 station dump` — if `tx retries` is climbing or the rate is capped at 54 Mbit/s, WMM/HT is missing from `hostapd.conf`. The helper enables short GI; verify with `preamble: short` in the station dump. `power_save` is turned off where the driver supports it (iwlwifi AP-mode vifs reject it with `-95`). |
 | IPv6 clients fail to reach Sunshine (UFW `DPT=47989` blocks) | The helper inserts an `ip6tables` INPUT accept on `ap0` alongside the IPv4 one; if you upgraded from an older version, re-run `./install.sh` and toggle the hotspot. |
 | Connects but no internet | Check `iptables -L INPUT -n` — UFW's DROP policy must not cover `ap0` (the helper inserts an ACCEPT). |
