@@ -1,0 +1,11 @@
+[Unit]
+Description=Run the Omarchy hotspot watchdog every 30s
+Documentation=https://github.com/muhammad-shameel-ks/omarchy-hotspot
+
+[Timer]
+OnBootSec=45
+OnUnitActiveSec=30
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

@@ -42,7 +42,15 @@ echo "==> Telling NetworkManager to leave ap0 alone"
 install -m 644 "$NM_CONF_SRC" /etc/NetworkManager/conf.d/99-unmanaged-ap0.conf
 nmcli general reload || true
 
+echo "==> Installing the watchdog (repairs an AP whose radio context vanished)"
+# hostapd keeps running (and the bar keeps showing "on") when the phy drops the
+# AP's channel, so something root-side has to notice and restart it.
+install -m 644 "$REPO_DIR/config/omarchy-hotspot-watchdog.service" /etc/systemd/system/omarchy-hotspot-watchdog.service
+install -m 644 "$REPO_DIR/config/omarchy-hotspot-watchdog.timer" /etc/systemd/system/omarchy-hotspot-watchdog.timer
+systemctl daemon-reload
+systemctl enable --now omarchy-hotspot-watchdog.timer
+
 echo
 echo "Done! Now install the widget with:"
-echo "  omarchy plugin add https://github.com/shivamnarkar47/omarchy-hotspot"
-echo "  omarchy plugin enable io.github.shivamnarkar47.omarchy-hotspot --section right"
+echo "  omarchy plugin add https://github.com/muhammad-shameel-ks/omarchy-hotspot"
+echo "  omarchy plugin enable io.github.muhammad-shameel-ks.omarchy-hotspot --section tray --before omarchy.bluetooth"

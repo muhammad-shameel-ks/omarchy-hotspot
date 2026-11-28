@@ -1,9 +1,9 @@
 {
   "schemaVersion": 1,
-  "id": "io.github.shivamnarkar47.omarchy-hotspot",
+  "id": "io.github.muhammad-shameel-ks.omarchy-hotspot",
   "name": "Mobile Hotspot",
-  "version": "1.0.0",
-  "author": "Shivam Narkar",
+  "version": "1.1.0",
+  "author": "Shivam Narkar; fork maintained by Muhammad Shameel Ks",
   "description": "Mobile hotspot toggle: serves a Wi-Fi AP (OmarchyHotspot) while the current connection stays up",
   "kinds": [
     "bar-widget"

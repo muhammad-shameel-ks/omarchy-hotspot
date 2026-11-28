@@ -20,25 +20,97 @@ AP_CONF="$RUN_DIR/hostapd.conf"
 AP_PID="$RUN_DIR/hostapd.pid"
 AP_SUBNET="10.42.0.0/24"
 AP_GATEWAY="10.42.0.1"
+# Exists while the AP is meant to be up; the watchdog repairs a dead radio only
+# while it is present, so a hotspot the user turned off stays off.
+ENABLE_MARK="$RUN_DIR/enabled"
 
 station_iface() {
   nmcli -t -f DEVICE,TYPE device status 2>/dev/null | grep -E ':wifi$' | head -1 | cut -d: -f1
 }
 
-station_channel() {
+# wiphy name ("phy0") backing the station interface.
+station_phy() {
   local iface
   iface="$(station_iface)"
   [ -n "$iface" ] || return 0
-  iw dev "$iface" info 2>/dev/null | awk '/channel/ { print $2; exit }'
+  iw dev "$iface" info 2>/dev/null | awk '/wiphy/ { print "phy" $2; exit }'
+}
+
+# True only when the station is really on a network. A managed vif can report a
+# channel without being associated (leftover from a scan), and mirroring that
+# would drag the AP onto a band nothing asked for.
+station_associated() {
+  local iface
+  iface="$(station_iface)"
+  [ -n "$iface" ] || return 1
+  iw dev "$iface" link 2>/dev/null | grep -q '^Connected'
+}
+
+station_channel() {
+  station_associated || return 0
+  iw dev "$(station_iface)" info 2>/dev/null | awk '/channel/ { print $2; exit }'
+}
+
+# Preferred 5 GHz channels, in order: UNII-1 (36-48). It is 80 MHz capable and
+# carries no DFS / no-IR flag on the Intel phys this plugin targets, so the AP
+# beacons immediately instead of waiting out a radar CAC.
+FIVE_GHZ_CHANNELS="36 40 44 48"
+# 80 MHz block centre of UNII-1 is 5210 MHz -> VHT seg0 index 42.
+FIVE_GHZ_SEG0_80=42
+
+# True when the phy currently allows an AP to beacon on channel $1.
+# `iw phy` marks an unusable channel with "no IR", "disabled", "radar
+# detection" or "passive scanning"; a bare "(NN.N dBm)" line is legal here.
+channel_has_ir() {
+  local phy line
+  phy="$(station_phy)"
+  [ -n "$phy" ] || return 1
+  line="$(iw phy "$phy" info 2>/dev/null | grep -E "MHz \[$1\] " | head -1)"
+  case "$line" in
+    "" | *"no IR"* | *disabled* | *"radar detection"* | *"passive scanning"*) return 1 ;;
+  esac
+  return 0
+}
+
+# iwlwifi's LAR leaves a self-managed phy at the world regdomain (every 5 GHz
+# channel marked "no IR") until it decodes a country IE. A scan on the station
+# vif is what feeds it, and AP mode blocks off-channel scans, so this has to
+# run before hostapd takes the radio. Best-effort: if the scan fails or no AP
+# advertises a country, the caller falls back to 2.4 GHz.
+refresh_regdomain_5ghz() {
+  local iface
+  iface="$(station_iface)"
+  [ -n "$iface" ] || return 0
+  station_associated && return 0
+  logger -t omarchy-hotspot "5 GHz has no IR; scanning $iface for a country hint"
+  timeout 20 iw dev "$iface" scan >/dev/null 2>&1 || true
+  sleep 1
+}
+
+# First channel from FIVE_GHZ_CHANNELS the phy allows an AP to beacon on.
+# If none is legal yet, scan once (twice at most) to let LAR update the
+# regdomain, then re-check.
+pick_5ghz_channel() {
+  local ch attempt
+  for attempt in 1 2 3; do
+    for ch in $FIVE_GHZ_CHANNELS; do
+      if channel_has_ir "$ch"; then
+        echo "$ch"
+        return 0
+      fi
+    done
+    [ "$attempt" -eq 3 ] && break
+    # Never scan while hostapd owns the phy: it would fail or drop the AP.
+    ap_up && break
+    refresh_regdomain_5ghz
+  done
 }
 
 # Channel width the station uses ("20", "40", "80", "160"). iw prints one
 # line: "channel 1 (2412 MHz), width: 40 MHz, center1: 2422 MHz".
 station_width() {
-  local iface
-  iface="$(station_iface)"
-  [ -n "$iface" ] || return 0
-  iw dev "$iface" info 2>/dev/null | awk '{ for (i = 1; i <= NF; i++) if ($i == "width:") { print $(i + 1); exit } }'
+  station_associated || return 0
+  iw dev "$(station_iface)" info 2>/dev/null | awk '{ for (i = 1; i <= NF; i++) if ($i == "width:") { print $(i + 1); exit } }'
 }
 
 # "plus" | "minus" | "" — secondary channel direction from center frequency.
@@ -86,8 +158,23 @@ vif_exists() {
   iw dev "$VIF" info >/dev/null 2>&1
 }
 
+# hostapd's unit is running. On its own this proves nothing about the radio,
+# see ap_up.
 hotspot_on() {
   systemctl is-active --quiet omarchy-hotspot 2>/dev/null
+}
+
+# Channel the vif is operating on ("" once the radio context is gone).
+vif_channel() {
+  iw dev "$VIF" info 2>/dev/null | awk '{ for (i = 1; i <= NF; i++) if ($i == "channel") { print $(i + 1); exit } }'
+}
+
+# The AP is really serving only when hostapd runs AND the vif holds a channel.
+# hostapd survives the radio losing its channel (rfkill, NetworkManager taking
+# the phy, an iwlwifi reset) while still reporting AP-ENABLED, so unit state
+# alone shows a dead hotspot as "on" and leaves it dead until a manual restart.
+ap_up() {
+  hotspot_on && [ -n "$(vif_channel)" ]
 }
 
 # The human who invoked us (root when run directly). The password must stay
@@ -129,10 +216,9 @@ ensure_state() {
 
 ensure_vif() {
   vif_exists && return 0
-  local iface phy
-  iface="$(station_iface)"
-  [ -n "$iface" ] || { echo "no-wifi-device" >&2; return 1; }
-  phy="phy$(iw dev "$iface" info | awk '/wiphy/ { print $2; exit }')"
+  local phy
+  phy="$(station_phy)"
+  [ -n "$phy" ] || { echo "no-wifi-device" >&2; return 1; }
   iw phy "$phy" interface add "$VIF" type __ap
   for _ in $(seq 1 20); do
     vif_exists && return 0
@@ -143,8 +229,20 @@ ensure_vif() {
 }
 
 write_hostapd_conf() {
-  local channel freq mode ht seg0 seg1 chwidth
+  local channel freq mode ht seg0 seg1 chwidth width solo_5ghz
+  solo_5ghz=0
   channel="$(station_channel)"
+  width="$(station_width)"
+  if [ -z "$channel" ]; then
+    # No station link, so nothing pins the radio: serve 5 GHz rather than
+    # falling back to 2.4 GHz. (While associated, iwlwifi's #channels <= 1
+    # rule forces the AP to mirror the station's channel and width.)
+    channel="$(pick_5ghz_channel)"
+    if [ -n "$channel" ]; then
+      width=80
+      solo_5ghz=1
+    fi
+  fi
   if [ -z "$channel" ]; then
     channel=1
   fi
@@ -160,28 +258,32 @@ write_hostapd_conf() {
   # firmware beacons on the shared phy. Using the actual center1 avoids the
   # "Frequency not present (seg0)" failure when the primary channel sits
   # asymmetrically inside the VHT80/160 block.
-  case "$(station_width)" in
+  case "$width" in
     40)
       if [ "$(station_center_offset)" = "minus" ]; then
-        ht="[HT40-]"
+        ht="[HT40-][SHORT-GI-20][SHORT-GI-40]"
       else
-        ht="[HT40+]"
+        ht="[HT40+][SHORT-GI-20][SHORT-GI-40]"
       fi
       ;;
     80)
-      ht="[HT40+]"
+      ht="[HT40+][SHORT-GI-20][SHORT-GI-40]"
       chwidth=1
-      local vhtcenter80
-      vhtcenter80="$(station_vht_center)"
-      if [ -n "$vhtcenter80" ]; then
-        seg0=$(((vhtcenter80 - 5000) / 5))
+      if [ "$solo_5ghz" = 1 ]; then
+        seg0=$FIVE_GHZ_SEG0_80
       else
-        # Fallback: primary at the low edge of the 80 MHz block.
-        seg0=$(((freq + 20 - 5000) / 5))
+        local vhtcenter80
+        vhtcenter80="$(station_vht_center)"
+        if [ -n "$vhtcenter80" ]; then
+          seg0=$(((vhtcenter80 - 5000) / 5))
+        else
+          # Fallback: primary at the low edge of the 80 MHz block.
+          seg0=$(((freq + 20 - 5000) / 5))
+        fi
       fi
       ;;
     160)
-      ht="[HT40+]"
+      ht="[HT40+][SHORT-GI-20][SHORT-GI-40]"
       chwidth=2
       local vhtcenter
       vhtcenter="$(station_vht_center)"
@@ -194,7 +296,7 @@ write_hostapd_conf() {
       fi
       ;;
     *)
-      ht="[HT20]"
+      ht="[HT20][SHORT-GI-20]"
       ;;
   esac
 
@@ -204,6 +306,8 @@ driver=nl80211
 ssid=$(ap_ssid)
 hw_mode=$mode
 channel=$channel
+ieee80211n=1
+wmm_enabled=1
 wpa=2
 wpa_passphrase=$(cat "$PASS_FILE")
 wpa_key_mgmt=WPA-PSK
@@ -216,15 +320,23 @@ ${seg1:+vht_oper_centr_freq_seg1_idx=$seg1}
 ignore_broadcast_ssid=0
 EOF
   chmod 600 "$AP_CONF"
+  # Which band/width was chosen, and whether the station pinned it: the panel
+  # runs this helper via pkexec, so stderr would only reach the panel. The
+  # journal is where a "why is it on 2.4 GHz" question can be answered later.
+  logger -t omarchy-hotspot "serving $VIF: ssid=$(ap_ssid) hw_mode=$mode channel=$channel width=${width:-20} ht=$ht vht_seg0=${seg0:-none}"
 }
 
 start_ap() {
   ensure_state
-  ensure_vif
+  # Stop the old instance before choosing a channel: pick_5ghz_channel scans
+  # for a country hint, and a running hostapd (or an existing ap0) blocks
+  # off-channel scans.
+  systemctl stop omarchy-hotspot 2>/dev/null || true
+  iw dev "$VIF" del 2>/dev/null || true
   write_hostapd_conf
+  ensure_vif
 
   ip link set "$VIF" up
-  systemctl stop omarchy-hotspot 2>/dev/null || true
   # Transient unit: keeps hostapd in foreground (no -B fork bugs), logs to
   # journald, and survives the pkexec session.
   if ! systemd-run --unit=omarchy-hotspot --collect hostapd "$AP_CONF"; then
@@ -239,6 +351,10 @@ start_ap() {
   fi
   ip addr replace "$AP_GATEWAY/24" dev "$VIF" 2>/dev/null || true
   ip link set "$VIF" up
+  # Never let the AP vif sleep: power save adds beacon/DTIM latency to every
+  # downlink frame. NetworkManager sets this for managed links only, and ap0
+  # is deliberately unmanaged.
+  iw dev "$VIF" set power_save off 2>/dev/null || true
 
   # Forward + NAT through the default route (any uplink, VLAN included).
   sysctl -q -w net.ipv4.ip_forward=1
@@ -252,6 +368,12 @@ start_ap() {
   # WPA2-authenticated AP clients are trusted; accept everything from ap0.
   iptables -C INPUT -i "$VIF" -j ACCEPT 2>/dev/null \
     || iptables -I INPUT -i "$VIF" -j ACCEPT
+  # UFW's IPv6 path has no equivalent of the IPv4 rule above, so a client that
+  # tries the host's link-local address first gets its control connection
+  # dropped (logged as "UFW BLOCK ... DPT=47989") before falling back to IPv4.
+  ip6tables -C INPUT -i "$VIF" -j ACCEPT 2>/dev/null \
+    || ip6tables -I INPUT -i "$VIF" -j ACCEPT 2>/dev/null \
+    || true
 
   # DHCP/DNS for clients; explicit upstreams (systemd-resolved's, else CDN).
   local servers=()
@@ -279,12 +401,20 @@ start_ap() {
     --log-dhcp \
     "${servers[@]}" \
     --dhcp-range=10.42.0.10,10.42.0.200,255.255.255.0,12h
+
+  # From here the AP counts as wanted, so if the radio drops the channel later
+  # the watchdog restarts it instead of leaving it silently dead.
+  : >"$ENABLE_MARK"
 }
 
+# Tear the AP down. Deliberately leaves $ENABLE_MARK alone: the watchdog
+# restarts through here, and a restart that fails (radio still rfkill'd) must
+# not forget that the hotspot is wanted.
 stop_ap() {
   systemctl stop omarchy-hotspot 2>/dev/null || true
   systemctl stop omarchy-hotspot-dns 2>/dev/null || true
   iptables -D INPUT -i "$VIF" -j ACCEPT 2>/dev/null || true
+  ip6tables -D INPUT -i "$VIF" -j ACCEPT 2>/dev/null || true
   iptables -t nat -D POSTROUTING -s "$AP_SUBNET" ! -d "$AP_SUBNET" -j MASQUERADE 2>/dev/null || true
   iptables -D FORWARD -i "$VIF" -j ACCEPT 2>/dev/null || true
   iptables -D FORWARD -o "$VIF" -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || true
@@ -297,16 +427,12 @@ uplink_iface() {
 }
 
 status_text() {
-  if ! hotspot_on; then
+  local channel clients
+  if ! ap_up; then
     echo "off $(ap_ssid)"
     return
   fi
-  local iface channel clients
-  iface="$(station_iface)"
-  channel="$(iw dev "$iface" info 2>/dev/null | awk '/channel/ { print $2; exit }')"
-  if [ -z "$channel" ]; then
-    channel="$(iw dev "$VIF" info 2>/dev/null | awk '/channel/ { print $2; exit }')"
-  fi
+  channel="$(vif_channel)"
   clients="$(iw dev "$VIF" station dump 2>/dev/null | grep -c '^Station' || true)"
   # The passphrase is intentionally NOT echoed here; the bar reads it directly
   # from the secret file (owned by the user) to keep it out of this channel.
@@ -420,6 +546,18 @@ run_tests() {
   iw dev "$VIF" del 2>/dev/null || true
 }
 
+# Repair an AP whose radio context vanished while it was meant to be up.
+# Driven by omarchy-hotspot-watchdog.timer (root); it is deliberately not
+# reachable through the passwordless pkexec path.
+watchdog() {
+  [ -e "$ENABLE_MARK" ] || return 0
+  ap_up && return 0
+  echo "hotspot wanted but not serving (unit=$(systemctl is-active omarchy-hotspot 2>&1), channel='$(vif_channel)'); restarting" >&2
+  iw dev "$VIF" info >&2 2>&1 || true
+  stop_ap
+  start_ap
+}
+
 # The passwordless pkexec polkit rule lets the bar run this helper as root.
 # Restrict that path to the subcommands the bar actually uses; diagnostic
 # subcommands (debug/sniff/test) stay available to direct root invocation
@@ -428,7 +566,10 @@ helper_dispatch() {
   case "$1" in
     status) status_text ;;
     toggle)
-      if hotspot_on; then
+      if ap_up; then
+        # Turning it off is the one action that drops the intent to serve, so
+        # the watchdog stops repairing until it is switched back on.
+        rm -f "$ENABLE_MARK"
         stop_ap
       else
         start_ap
@@ -442,6 +583,7 @@ helper_dispatch() {
         exit 2
       fi
       case "$1" in
+        watchdog) watchdog ;;
         test) run_tests ;;
         sniff)
           timeout 6 tcpdump -i "$VIF" -n -c 25 2>&1 | head -28
@@ -457,7 +599,7 @@ helper_dispatch() {
           pgrep -a hostapd 2>&1
           ;;
         *)
-          echo "usage: omarchy-hotspot-helper {status|toggle|set-password|set-ssid|debug|test}" >&2
+          echo "usage: omarchy-hotspot-helper {status|toggle|set-password|set-ssid|watchdog|debug|test}" >&2
           exit 2
           ;;
       esac

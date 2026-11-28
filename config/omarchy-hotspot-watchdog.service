@@ -1,0 +1,8 @@
+[Unit]
+Description=Omarchy hotspot watchdog (repair an AP that lost its radio)
+Documentation=https://github.com/muhammad-shameel-ks/omarchy-hotspot
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/omarchy-hotspot-helper watchdog

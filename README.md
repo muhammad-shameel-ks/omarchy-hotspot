@@ -4,6 +4,12 @@ A **mobile hotspot that never drops your Wi-Fi**. One click in your Omarchy
 bar turns this laptop into a Wi-Fi AP (`OmarchyHotspot`) that shares your
 current connection — while the station link stays up the entire time.
 
+> **Fork:** this is `muhammad-shameel-ks/omarchy-hotspot`, a fork of
+> `shivamnarkar47/omarchy-hotspot`. It adds an automatic 5 GHz regulatory
+> scan, short guard interval, `power_save` off on the AP vif, and an IPv6
+> INPUT accept for `ap0`. Installing it under this fork's plugin id keeps
+> upstream updates from overwriting those changes.
+
 ![kinds](https://img.shields.io/badge/Omarchy-shell%20plugin-8b5cf6) ![license](https://img.shields.io/badge/license-MIT-green) ![ci](https://github.com/shivamnarkar47/omarchy-hotspot/actions/workflows/ci.yml/badge.svg)
 
 ![Hotspot panel](docs/hotspot-panel.png)
@@ -17,6 +23,7 @@ current connection — while the station link stays up the entire time.
 - 📱 **Scannable QR code** — join with any phone camera (`WIFI:T:WPA;S:OmarchyHotspot;P:…;;`), shown right in the popup.
 - 🎛️ **Interactive panel** — hero toggle, live status (uplink, channel, connected clients), copy-password, keyboard navigation (`j/k`, `Enter`, `Esc`).
 - 🌐 **Shares any uplink** — NAT follows the default route: Ethernet, phone tether, or a VLAN-tagged interface. Whatever carries your internet is shared.
+- 📶 **5 GHz by default** — with no station link the AP pins UNII-1 (channel 36, VHT80), so phones get the fast band instead of falling back to 2.4 GHz.
 - 🔒 **WPA2** with a persistent random password — **editable in the panel** (pencil icon → inline field; takes effect immediately, QR regenerates).
 - ⚡ **Passwordless toggling** — a scoped polkit rule lets the bar widget drive the root helper without prompts.
 
@@ -39,9 +46,14 @@ The AP runs on a **virtual interface** (`ap0`) alongside your station interface:
   (`omarchy-hotspot-dns.service`).
 - **iptables** does NAT/forwarding, with an explicit INPUT accept on `ap0` —
   UFW's default DROP policy would otherwise eat client DHCP/DNS.
-- The bar plugin (`io.github.shivamnarkar47.omarchy-hotspot`) polls `status` via `pkexec` and renders
+- **A watchdog** (`omarchy-hotspot-watchdog.timer`, every 30 s) restarts the AP
+  when hostapd is still running but the vif has lost its channel — the state a
+  radio reset, an rfkill toggle or a scan stealing the phy leaves behind, which
+  otherwise shows as "on" while nothing can join.
+- The bar plugin (`io.github.muhammad-shameel-ks.omarchy-hotspot`) polls `status` via `pkexec` and renders
   the popup with the QR matrix (qrencode → 0/1 modules, same format as
-  `omarchy.wifiqr`).
+  `omarchy.wifiqr`). `status` reports `on` only when the AP is *actually*
+  serving (hostapd active **and** `ap0` holding a channel).
 
 ## Requirements
 
@@ -54,8 +66,10 @@ The AP runs on a **virtual interface** (`ap0`) alongside your station interface:
   # look for: #{ managed } <= 1, #{ AP, ... } <= 1
   ```
   Intel AX200/AX210 (iwlwifi) work; the AP **must mirror the station's
-  channel and channel width** (the helper does this automatically — a width
-  mismatch makes iwlwifi silently refuse to beacon).
+  channel and channel width** while it is associated (a single phy context per
+  radio, i.e. `#channels <= 1`), which is why the helper follows the station
+  and only picks its own band — UNII-1, channel 36, VHT80 — when there is no
+  station link. A width mismatch makes iwlwifi silently refuse to beacon.
 
 ## Installation
 
@@ -63,12 +77,12 @@ The repository root is a valid Omarchy plugin (`manifest.json` at the root,
 validated by `omarchy plugin validate`). Two steps:
 
 ```sh
-# 1. The bar widget (installs as io.github.shivamnarkar47.omarchy-hotspot from the repo's manifest)
-omarchy plugin add https://github.com/shivamnarkar47/omarchy-hotspot --yes
-omarchy plugin enable io.github.shivamnarkar47.omarchy-hotspot --section right
+# 1. The bar widget (installs as io.github.muhammad-shameel-ks.omarchy-hotspot from the repo's manifest)
+omarchy plugin add https://github.com/muhammad-shameel-ks/omarchy-hotspot --yes
+omarchy plugin enable io.github.muhammad-shameel-ks.omarchy-hotspot --section tray --before omarchy.bluetooth
 
 # 2. The system helper (root helper, polkit rule, NM config, packages)
-git clone https://github.com/shivamnarkar47/omarchy-hotspot.git
+git clone https://github.com/muhammad-shameel-ks/omarchy-hotspot.git
 cd omarchy-hotspot
 ./install.sh          # asks for your password once
 ```
@@ -79,14 +93,17 @@ cd omarchy-hotspot
 2. Installs `src/omarchy-hotspot-helper` → `/usr/local/bin/`
 3. Installs the polkit rule (passwordless `pkexec` for the helper only)
 4. Tells NetworkManager to never touch `ap0` (it would force station mode)
+5. Installs and enables `omarchy-hotspot-watchdog.timer` (self-repair)
 
 ## Removal
 
 ```sh
-omarchy plugin remove io.github.shivamnarkar47.omarchy-hotspot --yes      # bar widget
+omarchy plugin remove io.github.muhammad-shameel-ks.omarchy-hotspot --yes      # bar widget
 sudo rm /usr/local/bin/omarchy-hotspot-helper  # system helper
 sudo rm /etc/polkit-1/rules.d/50-omarchy-hotspot.rules
 sudo rm /etc/NetworkManager/conf.d/99-unmanaged-ap0.conf
+sudo systemctl disable --now omarchy-hotspot-watchdog.timer
+sudo rm /etc/systemd/system/omarchy-hotspot-watchdog.{timer,service} && sudo systemctl daemon-reload
 nmcli general reload
 sudo pacman -Rns hostapd dnsmasq               # optional: if nothing else uses them
 ```
@@ -105,9 +122,14 @@ sudo pacman -Rns hostapd dnsmasq               # optional: if nothing else uses 
 | Symptom | Cause / fix |
 |---|---|
 | Phone can't see the AP | AP channel width ≠ station width. Recreate the profile / check `journalctl -u omarchy-hotspot`. |
+| AP is on 2.4 GHz when you expected 5 GHz | Two causes. **Station associated on 2.4 GHz:** iwlwifi allows only one channel for station + AP, so the AP must mirror it — disconnect the station (share Ethernet instead) and toggle again. **No station, still 2.4 GHz:** the Intel phy's LAR is at the world regdomain and marks every 5 GHz channel `no IR`; the helper scans once before starting hostapd to feed LAR a country IE, then re-checks. If it still falls back to ch1, `iw phy phy0 info \| grep 'MHz \[36\]'` will show `no IR` — the radio has not learned a country and cannot beacon 5 GHz yet. |
+| Moonlight shows "Slow connection to PC" | Check the AP channel first: `iw dev ap0 info` (2.4 GHz/20 MHz is the usual cause). Then `iw dev ap0 station dump` — if `tx retries` is climbing or the rate is capped at 54 Mbit/s, WMM/HT is missing from `hostapd.conf`. The helper also disables `power_save` on `ap0` and enables short GI; verify with `iw dev ap0 get power_save` and `preamble: short` in the station dump. |
+| IPv6 clients fail to reach Sunshine (UFW `DPT=47989` blocks) | The helper inserts an `ip6tables` INPUT accept on `ap0` alongside the IPv4 one; if you upgraded from an older version, re-run `./install.sh` and toggle the hotspot. |
 | Connects but no internet | Check `iptables -L INPUT -n` — UFW's DROP policy must not cover `ap0` (the helper inserts an ACCEPT). |
+| Connected on 5 GHz but capped around 20–25 Mbps | hostapd is running legacy 802.11a rates: `iw dev ap0 station dump` shows `tx bitrate: 54.0 MBit/s` and `WMM/WME: no`. HT/VHT need `ieee80211n=1` **and** `wmm_enabled=1` in `hostapd.conf` (the helper writes both; a hand-edited config that omits them beacons 5 GHz without any MCS rates). |
 | `nl80211: Match already configured` | The `ap0` vif must be `ip link set up` **before** hostapd starts (the helper does this). |
 | No DHCP | `journalctl -u omarchy-hotspot-dns` — verify `--log-dhcp` shows DISCOVER → OFFER → ACK. |
+| Bar shows the hotspot on, but no client can see or join it | hostapd kept running while the phy dropped `ap0`'s channel (radio reset, rfkill toggle, something stealing the phy). `iw dev ap0 info` shows no `channel:` line. The helper now reports this as `off`, and `omarchy-hotspot-watchdog.timer` restarts the AP within 30 s — check `journalctl -u omarchy-hotspot-watchdog` for `hotspot wanted but not serving`. |
 | Turned on but nothing happens / no error | Opening the popup when the hotspot fails now shows a red **HOTSPOT FAILED TO START** banner with the reason. If the panel stays silent, the toggle itself may not have run the helper (polkit) — check `journalctl -u omarchy-hotspot` and that the passwordless pkexec rule in `/etc/polkit-1/rules.d/50-omarchy-hotspot.rules` matches your user. |
 
 ## Extending
@@ -122,7 +144,8 @@ plugin/
 ```
 
 Ideas: client list with MACs, per-client bandwidth, SSID/password settings
-in `shell.json`, 5GHz band preference, WPA3, scheduled on/off.
+in `shell.json`, a band override for the mirrored-station case, WPA3,
+scheduled on/off.
 
 ## Credits
 
