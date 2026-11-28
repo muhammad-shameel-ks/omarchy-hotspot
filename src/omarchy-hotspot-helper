@@ -321,6 +321,7 @@ wpa_key_mgmt=WPA-PSK
 rsn_pairwise=CCMP
 ht_capab=$ht
 ${seg0:+ieee80211ac=1}
+${seg0:+vht_capab=[SHORT-GI-80]}
 ${seg0:+vht_oper_chwidth=$chwidth}
 ${seg0:+vht_oper_centr_freq_seg0_idx=$seg0}
 ${seg1:+vht_oper_centr_freq_seg1_idx=$seg1}
