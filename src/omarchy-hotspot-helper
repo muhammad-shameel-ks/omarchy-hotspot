@@ -88,8 +88,12 @@ refresh_regdomain_5ghz() {
   # which leaves the phy at the world regdomain.
   nmcli device wifi rescan >/dev/null 2>&1 || true
   # LAR updates asynchronously once the firmware processes the scan results.
-  for _ in $(seq 1 12); do
+  # Retry the rescan halfway in case the first one hit NM's scan cooldown.
+  for i in $(seq 1 12); do
     channel_has_ir 36 && return 0
+    if [ "$i" -eq 6 ]; then
+      nmcli device wifi rescan >/dev/null 2>&1 || true
+    fi
     sleep 1
   done
 }
