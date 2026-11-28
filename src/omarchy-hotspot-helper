@@ -78,13 +78,20 @@ channel_has_ir() {
 # run before hostapd takes the radio. Best-effort: if the scan fails or no AP
 # advertises a country, the caller falls back to 2.4 GHz.
 refresh_regdomain_5ghz() {
-  local iface
+  local iface _
   iface="$(station_iface)"
   [ -n "$iface" ] || return 0
   station_associated && return 0
-  logger -t omarchy-hotspot "5 GHz has no IR; scanning $iface for a country hint"
-  timeout 20 iw dev "$iface" scan >/dev/null 2>&1 || true
-  sleep 1
+  logger -t omarchy-hotspot "5 GHz has no IR; asking NetworkManager to scan $iface for a country hint"
+  # NetworkManager's scan reaches every band and feeds iwlwifi's LAR. A direct
+  # `iw dev ... scan` on a disconnected managed vif can return only the cache,
+  # which leaves the phy at the world regdomain.
+  nmcli device wifi rescan >/dev/null 2>&1 || true
+  # LAR updates asynchronously once the firmware processes the scan results.
+  for _ in $(seq 1 12); do
+    channel_has_ir 36 && return 0
+    sleep 1
+  done
 }
 
 # First channel from FIVE_GHZ_CHANNELS the phy allows an AP to beacon on.
@@ -351,9 +358,8 @@ start_ap() {
   fi
   ip addr replace "$AP_GATEWAY/24" dev "$VIF" 2>/dev/null || true
   ip link set "$VIF" up
-  # Never let the AP vif sleep: power save adds beacon/DTIM latency to every
-  # downlink frame. NetworkManager sets this for managed links only, and ap0
-  # is deliberately unmanaged.
+  # Best effort: never let the AP vif sleep. iwlwifi rejects this on AP-mode
+  # vifs (-95), where PS is not applicable anyway; other drivers honour it.
   iw dev "$VIF" set power_save off 2>/dev/null || true
 
   # Forward + NAT through the default route (any uplink, VLAN included).

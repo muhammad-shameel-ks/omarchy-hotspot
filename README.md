@@ -6,9 +6,9 @@ current connection — while the station link stays up the entire time.
 
 > **Fork:** this is `muhammad-shameel-ks/omarchy-hotspot`, a fork of
 > `shivamnarkar47/omarchy-hotspot`. It adds an automatic 5 GHz regulatory
-> scan, short guard interval, `power_save` off on the AP vif, and an IPv6
-> INPUT accept for `ap0`. Installing it under this fork's plugin id keeps
-> upstream updates from overwriting those changes.
+> scan, short guard interval, `power_save` off on the AP vif where the driver
+> allows it, and an IPv6 INPUT accept for `ap0`. Installing it under this fork's
+> plugin id keeps upstream updates from overwriting those changes.
 
 ![kinds](https://img.shields.io/badge/Omarchy-shell%20plugin-8b5cf6) ![license](https://img.shields.io/badge/license-MIT-green) ![ci](https://github.com/shivamnarkar47/omarchy-hotspot/actions/workflows/ci.yml/badge.svg)
 
@@ -122,8 +122,8 @@ sudo pacman -Rns hostapd dnsmasq               # optional: if nothing else uses 
 | Symptom | Cause / fix |
 |---|---|
 | Phone can't see the AP | AP channel width ≠ station width. Recreate the profile / check `journalctl -u omarchy-hotspot`. |
-| AP is on 2.4 GHz when you expected 5 GHz | Two causes. **Station associated on 2.4 GHz:** iwlwifi allows only one channel for station + AP, so the AP must mirror it — disconnect the station (share Ethernet instead) and toggle again. **No station, still 2.4 GHz:** the Intel phy's LAR is at the world regdomain and marks every 5 GHz channel `no IR`; the helper scans once before starting hostapd to feed LAR a country IE, then re-checks. If it still falls back to ch1, `iw phy phy0 info \| grep 'MHz \[36\]'` will show `no IR` — the radio has not learned a country and cannot beacon 5 GHz yet. |
-| Moonlight shows "Slow connection to PC" | Check the AP channel first: `iw dev ap0 info` (2.4 GHz/20 MHz is the usual cause). Then `iw dev ap0 station dump` — if `tx retries` is climbing or the rate is capped at 54 Mbit/s, WMM/HT is missing from `hostapd.conf`. The helper also disables `power_save` on `ap0` and enables short GI; verify with `iw dev ap0 get power_save` and `preamble: short` in the station dump. |
+| AP is on 2.4 GHz when you expected 5 GHz | Two causes. **Station associated on 2.4 GHz:** iwlwifi allows only one channel for station + AP, so the AP must mirror it — disconnect the station (share Ethernet instead) and toggle again. **No station, still 2.4 GHz:** the Intel phy's LAR is at the world regdomain and marks every 5 GHz channel `no IR`; the helper asks NetworkManager to rescan before starting hostapd, waits for LAR to allow ch36, then re-checks. If it still falls back to ch1, `iw phy phy0 info \| grep 'MHz \[36\]'` will show `no IR` — the radio has not learned a country and cannot beacon 5 GHz yet. |
+| Moonlight shows "Slow connection to PC" | Check the AP channel first: `iw dev ap0 info` (2.4 GHz/20 MHz is the usual cause). Then `iw dev ap0 station dump` — if `tx retries` is climbing or the rate is capped at 54 Mbit/s, WMM/HT is missing from `hostapd.conf`. The helper enables short GI; verify with `preamble: short` in the station dump. `power_save` is turned off where the driver supports it (iwlwifi AP-mode vifs reject it with `-95`). |
 | IPv6 clients fail to reach Sunshine (UFW `DPT=47989` blocks) | The helper inserts an `ip6tables` INPUT accept on `ap0` alongside the IPv4 one; if you upgraded from an older version, re-run `./install.sh` and toggle the hotspot. |
 | Connects but no internet | Check `iptables -L INPUT -n` — UFW's DROP policy must not cover `ap0` (the helper inserts an ACCEPT). |
 | Connected on 5 GHz but capped around 20–25 Mbps | hostapd is running legacy 802.11a rates: `iw dev ap0 station dump` shows `tx bitrate: 54.0 MBit/s` and `WMM/WME: no`. HT/VHT need `ieee80211n=1` **and** `wmm_enabled=1` in `hostapd.conf` (the helper writes both; a hand-edited config that omits them beacons 5 GHz without any MCS rates). |
